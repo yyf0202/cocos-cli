@@ -136,6 +136,9 @@ export function createTsceneMcpTools(
                     && (report.files.length > 0 || (report.migration?.updatedFiles.length ?? 0) > 0);
                 if (mutated) {
                     await refreshAssetBestEffort(resolve(projectPath, 'assets'));
+                    // A scene worker stopped before the conversion does not bring its old document back.
+                    const { getSceneWorkerLifecycle } = await importPackModule<typeof import('../core/scene/main-process/lifecycle-registry')>('scene', 'core/scene/main-process/lifecycle-registry');
+                    getSceneWorkerLifecycle()?.clearReopenOnStart();
                 }
                 return report as unknown as Record<string, unknown>;
             },

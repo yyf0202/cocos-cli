@@ -111,6 +111,11 @@ export class PrefabSoftReloadScheduler {
         this._resolveIdleWaitersIfIdle();
     }
 
+    /** A reload is scheduled or running. */
+    get pending(): boolean {
+        return !!this._timer || !!this._flushPromise;
+    }
+
     waitForIdle(): Promise<void> {
         if (!this._timer && !this._flushPromise) {
             return Promise.resolve();

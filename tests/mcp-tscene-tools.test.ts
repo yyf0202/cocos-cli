@@ -42,6 +42,7 @@ import {
     shouldExposeTsceneCustomTool,
 } from '../src/mcp/project-mode';
 import { createTsceneMcpTools } from '../src/mcp/tscene-tools';
+import { setSceneWorkerLifecycle } from '../src/core/scene/main-process/lifecycle-registry';
 
 describe('MCP tscene tool surface & tscene-convert dirty-scene guard', () => {
     const tempDirs: string[] = [];
@@ -52,6 +53,10 @@ describe('MCP tscene tool surface & tscene-convert dirty-scene guard', () => {
         mockRpcRequest.mockResolvedValue(false);
         mockConvertAssets.mockReturnValue({ status: 'ok', files: [], diagnostics: [] });
         mockRefreshAsset.mockResolvedValue(undefined);
+    });
+
+    afterEach(() => {
+        setSceneWorkerLifecycle(null);
     });
 
     afterAll(() => {
@@ -113,5 +118,35 @@ describe('MCP tscene tool surface & tscene-convert dirty-scene guard', () => {
         const standaloneRes = await convertTool!.handler({ inPlace: true, dryRun: false, to: 'text' });
         expect(standaloneRes.status).toBe('ok');
         expect(mockConvertAssets).toHaveBeenCalledTimes(3);
+    });
+
+    test('an in-place conversion forgets the document a stopped scene worker would have reopened', async () => {
+        const proj = mkdtempSync(join(tmpdir(), 'cocos-mcp-convert-'));
+        tempDirs.push(proj);
+        mkdirSync(join(proj, 'assets'), { recursive: true });
+        const clearReopenOnStart = jest.fn();
+        setSceneWorkerLifecycle({ clearReopenOnStart } as any);
+        const convertTool = createTsceneMcpTools(proj).find((t) => t.name === 'tscene-convert')!;
+        const converted = { status: 'ok', files: [{ from: 'assets/Main.scene', to: 'assets/Main.tscene' }], diagnostics: [] };
+
+        // Previews, refusals, failures and conversions that change nothing leave it alone.
+        mockConvertAssets.mockReturnValueOnce(converted);
+        await convertTool.handler({ inPlace: true, dryRun: true, to: 'text' });
+        mockConvertAssets.mockReturnValueOnce(converted);
+        await convertTool.handler({ inPlace: false, to: 'text' });
+        mockConvertAssets.mockReturnValueOnce({ status: 'error', files: [], diagnostics: [] });
+        await convertTool.handler({ inPlace: true, to: 'text' });
+        mockConvertAssets.mockReturnValueOnce({ status: 'ok', files: [], diagnostics: [] });
+        await convertTool.handler({ inPlace: true, to: 'text' });
+        mockHasOpen.mockResolvedValueOnce(true);
+        mockRpcRequest.mockResolvedValueOnce(true);
+        await convertTool.handler({ inPlace: true, to: 'text' });
+        expect(clearReopenOnStart).not.toHaveBeenCalled();
+
+        mockConvertAssets.mockReturnValueOnce(converted);
+        await convertTool.handler({ inPlace: true, to: 'text' });
+        expect(mockRefreshAsset).toHaveBeenCalledTimes(1);
+        expect(clearReopenOnStart).toHaveBeenCalledTimes(1);
+        expect(mockRefreshAsset.mock.invocationCallOrder[0]).toBeLessThan(clearReopenOnStart.mock.invocationCallOrder[0]);
     });
 });

@@ -1,6 +1,7 @@
-import { fork, ChildProcess } from 'child_process';
+import { fork, spawnSync, ChildProcess } from 'child_process';
 import path from 'path';
 import { EventEmitter } from 'events';
+import { appendFileSync } from 'fs';
 import { SceneProcessEventTag, SceneReadyChannel } from '../common';
 import { Rpc } from './rpc';
 import type { SceneCommandProviderRegistration } from './rpc';
@@ -10,6 +11,64 @@ import { getAvailablePort } from '../../../server/utils';
 
 export interface ISceneWorkerEvents {
     'restart': boolean,
+}
+
+export interface ISceneWorkerExit {
+    code: number | null;
+    signal: NodeJS.Signals | null;
+    /** The exit was not requested through stop(). */
+    crash: boolean;
+    /** SceneWorker restarts the process itself (autoRestart). */
+    willRestart: boolean;
+}
+
+const STOP_GRACE_MS = 10000;
+const KILL_CONFIRM_MS = 5000;
+
+/**
+ * One line per fork and exit, on the console and in COCOS_SCENE_WORKER_EVENT_LOG when set.
+ * A worker that exits during startup can fall entirely between process samples; these lines still account for it.
+ */
+function recordWorkerEvent(event: Record<string, unknown>): void {
+    const line = `[SceneWorkerEvent] ${JSON.stringify({ ...event, ownerPid: process.pid, at: Date.now() })}`;
+    console.log(line);
+    const file = process.env.COCOS_SCENE_WORKER_EVENT_LOG;
+    if (file) {
+        try {
+            appendFileSync(file, `${line}\n`, 'utf8');
+        } catch (error) {
+            console.warn('[SceneWorkerEventLogError]', String(error));
+        }
+    }
+}
+
+function isPidAlive(pid: number): boolean {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error: any) {
+        return error?.code === 'EPERM';
+    }
+}
+
+/** Force-kills the worker. On Windows this also takes down everything it spawned. */
+function killTree(child: ChildProcess): void {
+    const pid = child.pid;
+    if (!pid) {
+        return;
+    }
+    if (process.platform === 'win32') {
+        const result = spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, encoding: 'utf8' });
+        if (result.status !== 0 && isPidAlive(pid)) {
+            console.warn(`taskkill /T /F ${pid} failed: ${(result.stderr || result.stdout || result.error?.message || '').trim()}`);
+        }
+        return;
+    }
+    try {
+        child.kill('SIGKILL');
+    } catch {
+        // The process is already gone.
+    }
 }
 
 export class SceneWorker {
@@ -34,6 +93,20 @@ export class SceneWorker {
     private isRestarting = false; // 是否正在重启中
     private isManualStop = false; // 是否手动停止
     private commandProviderRegistration: SceneCommandProviderRegistration | null = null;
+
+    /** Restart after a crash. A lifecycle that starts the worker on demand turns this off. */
+    public autoRestart = true;
+    /** Called after every worker exit, once the restart decision is made. */
+    public exitHook: ((exit: ISceneWorkerExit) => void) | null = null;
+
+    public get pid(): number | null {
+        return this._process?.pid ?? null;
+    }
+
+    /** A crash restart is in progress. */
+    public get restarting(): boolean {
+        return this.isRestarting;
+    }
 
     async start(enginePath: string, projectPath: string): Promise<boolean> {
         if (this._process) {
@@ -85,6 +158,13 @@ export class SceneWorker {
                     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
                     execArgv: [`--inspect=${inspectPort}`],
                 });
+                const forked = this._process;
+                if (forked.pid) {
+                    recordWorkerEvent({ event: 'fork', pid: forked.pid });
+                    forked.once('exit', (code, signal) => {
+                        recordWorkerEvent({ event: 'exit', pid: forked.pid, code, signal });
+                    });
+                }
 
                 // 监听进程启动错误
                 const onError = (error: Error) => {
@@ -114,7 +194,7 @@ export class SceneWorker {
                     this._process?.off('error', onError);
                     this._process?.off('exit', onEarlyExit);
                     if (this._process) {
-                        this._process.kill('SIGTERM');
+                        killTree(this._process);
                         this._process = null;
                     }
                     releaseRegistration();
@@ -141,7 +221,7 @@ export class SceneWorker {
                     this._process?.off('error', onError);
                     this._process?.off('exit', onEarlyExit);
                     if (this._process) {
-                        this._process.kill('SIGTERM');
+                        killTree(this._process);
                         this._process = null;
                     }
                     releaseRegistration();
@@ -154,7 +234,7 @@ export class SceneWorker {
                 this._process.on('message', onReady);
 
                 // 启动RPC和注册监听器
-                registration = Rpc.startup(this._process);
+                registration = Rpc.attachWorker(this._process, this.isRestarting);
                 this.commandProviderRegistration = registration;
                 listenerPromise = this.registerListener();
                 listenerPromise.catch(failStartup);
@@ -168,63 +248,80 @@ export class SceneWorker {
         });
     }
 
-    async stop() {
-        const process = this._process;
-        if (!process) {
+    /**
+     * Stops the worker and resolves true only once its process has exited: the exit message first, then a
+     * forced kill after STOP_GRACE_MS, confirmed by the exit event or by the pid being gone.
+     */
+    async stop(): Promise<boolean> {
+        const child = this._process;
+        if (!child) {
             this.releaseCommandProvider();
             return true;
         }
         this.isManualStop = true;
-        disposeModuleMessages();
-        return new Promise<boolean>((resolve) => {
-            let settled = false;
-            let forceTimeout: ReturnType<typeof setTimeout> | undefined;
-            const cleanup = () => {
-                clearTimeout(timeout);
-                clearTimeout(forceTimeout);
-                process.off('exit', onExit);
-                process.off('error', onError);
-            };
-            const resolveOnce = (result: boolean) => {
-                if (settled) {
-                    return;
-                }
-                settled = true;
-                cleanup();
-                resolve(result);
-            };
-            const forceStop = () => {
-                if (settled || forceTimeout) return;
-                // Sending a signal does not prove the child has stopped writing.
-                forceTimeout = setTimeout(() => resolveOnce(false), 5000);
-                try { process.kill('SIGTERM'); } catch (_) { resolveOnce(false); }
-            };
-            const timeout = setTimeout(() => {
-                console.warn('Scene process stop timed out, force killing...');
-                forceStop();
-            }, 10000);
-
-            const onExit = () => {
-                console.log('Scene process stopped.');
-                this.clear();
-                resolveOnce(true);
-            };
-            const onError = (error: NodeJS.ErrnoException) => {
-                if (error.code === 'EPIPE' || error.message.includes('write EPIPE')) {
-                    return;
-                }
-                resolveOnce(false);
-            };
-
-            process.once('exit', onExit);
-            process.on('error', onError);
-
-            try {
-                process.send(SceneWorker.ExitWorkerEvent);
-            } catch (e) {
-                forceStop();
+        this.releaseModuleMessages();
+        const exited = () => child.exitCode != null || child.signalCode != null;
+        const waitExit = (ms: number) => new Promise<boolean>((resolve) => {
+            if (exited()) {
+                resolve(true);
+                return;
             }
+            const onExit = () => {
+                clearTimeout(timer);
+                resolve(true);
+            };
+            const timer = setTimeout(() => {
+                child.off('exit', onExit);
+                resolve(exited());
+            }, ms);
+            child.once('exit', onExit);
         });
+        // A write to a closing IPC channel (EPIPE) must not become an unhandled error.
+        const onError = (error: NodeJS.ErrnoException) => {
+            if (error.code === 'EPIPE' || error.message.includes('write EPIPE')) {
+                return;
+            }
+            console.warn('Scene process error while stopping:', error);
+        };
+        child.on('error', onError);
+        try {
+            let sent = false;
+            try {
+                child.send(SceneWorker.ExitWorkerEvent);
+                sent = true;
+            } catch {
+                // The channel is already closed.
+            }
+            let ok = await waitExit(sent ? STOP_GRACE_MS : 0);
+            if (!ok) {
+                console.warn(`Scene process ${child.pid} did not exit${sent ? ` in ${STOP_GRACE_MS} ms` : ''}, force killing...`);
+                killTree(child);
+                ok = await waitExit(KILL_CONFIRM_MS);
+            }
+            // Sending a signal does not prove the child has stopped writing.
+            if (!ok && child.pid && !isPidAlive(child.pid)) {
+                ok = true;
+            }
+            if (ok) {
+                console.log('Scene process stopped.');
+                this.resetProcessState();
+            } else {
+                console.error(`Scene process ${child.pid} is still alive after the kill`);
+            }
+            return ok;
+        } finally {
+            child.off('error', onError);
+        }
+    }
+
+    /** Forgets the stopped process. Event subscribers stay registered for the next start. */
+    private resetProcessState(): void {
+        this.releaseCommandProvider();
+        this.releaseModuleMessages();
+        this.currentRestartCount = 0;
+        this.isRestarting = false;
+        this.isManualStop = false;
+        this._process = null;
     }
 
     /**
@@ -338,17 +435,22 @@ export class SceneWorker {
             }
         });
 
-        this.process.on('exit', (code: number, signal) => {
+        const child = this.process;
+        child.on('exit', (code: number, signal) => {
             this.releaseCommandProvider(registration);
-            disposeModuleMessages();
+            this.releaseModuleMessages();
+            const isManualStop = this.isManualStop;
+            let willRestart = false;
             if (code !== 0) {
                 console.error(`场景进程退出异常 code:${code}, signal:${signal}`);
                 
                 // 判断是否为真正的崩溃（排除手动 kill 的情况）
                 const isCrash = this.isCrashExit(code);
                 
-                if (isCrash && !this.isManualStop && !this.isRestarting && this.enginePath && this.projectPath) {
+                if (isCrash && this.autoRestart && !this.isManualStop && !this.isRestarting && this.enginePath && this.projectPath) {
                     console.log('检测到场景进程崩溃，准备重启...');
+                    // restart() gives up once the attempts are used up.
+                    willRestart = this.currentRestartCount < this.maxRestartAttempts;
                     this.restart().catch(error => {
                         console.error('重启场景进程失败:', error);
                     });
@@ -363,9 +465,28 @@ export class SceneWorker {
 
             // 重置手动停止标志
             this.isManualStop = false;
+            if (!willRestart && this._process === child) {
+                // Not restarting: forget the dead process so the next start() can fork again.
+                this._process = null;
+            }
+            try {
+                this.exitHook?.({ code, signal, crash: !isManualStop && code !== 0, willRestart });
+            } catch (error) {
+                console.error('[Scene] exit hook failed:', error);
+            }
         });
         // 监听主进程模块的事件
         await listenModuleMessages();
+    }
+
+    /**
+     * Stops forwarding AssetDB and script notifications when the worker goes away. A host scene runtime that
+     * took over from the worker keeps receiving them: the listeners serve whichever provider is installed.
+     */
+    private releaseModuleMessages(): void {
+        if (!Rpc.hasCustomProvider()) {
+            disposeModuleMessages();
+        }
     }
 
     /** Releases only the provider registration acquired by the current Scene Worker. */

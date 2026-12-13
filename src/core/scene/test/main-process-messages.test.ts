@@ -22,6 +22,7 @@ jest.mock('../main-process/proxy/script-proxy', () => ({
 
 import { disposeModuleMessages, listenModuleMessages } from '../main-process/messages';
 import { ScriptProxy } from '../main-process/proxy/script-proxy';
+import { setSceneWorkerLifecycle } from '../main-process/lifecycle-registry';
 
 function asset(uuid: string) {
     return { uuid, meta: { importer: 'unknown' } } as any;
@@ -45,6 +46,7 @@ describe('main-process Asset DB notifications', () => {
 
     afterEach(() => {
         disposeModuleMessages();
+        setSceneWorkerLifecycle(null);
     });
 
     it('handles script RPC rejection and drops pending script work after disposal', async () => {
@@ -133,5 +135,66 @@ describe('main-process Asset DB notifications', () => {
 
         expect(assetChanged).toHaveBeenCalledTimes(1);
         expect(assetChanged).toHaveBeenCalledWith('normal-uuid');
+    });
+
+    it('drops AssetDB and script notifications unless the lifecycle has a running or starting worker', async () => {
+        let accepts = false;
+        setSceneWorkerLifecycle({ acceptsNotifications: () => accepts } as any);
+        const scripts = ScriptProxy as unknown as Record<string, jest.Mock>;
+        for (const name of Object.keys(scripts)) scripts[name].mockReset().mockResolvedValue(undefined);
+        await listenModuleMessages();
+
+        const script = { uuid: 'script-uuid', meta: { importer: 'typescript' } };
+        assetManager.emit('asset-add', script);
+        assetManager.emit('asset-change', script);
+        assetManager.emit('asset-change', asset('idle-uuid'));
+        assetManager.emit('asset-delete', asset('idle-uuid'));
+        assetManager.emit('asset-delete', script);
+        scriptManager.emit('pack-build-end', 'editor');
+        await flushNotifications();
+        expect(assetChanged).not.toHaveBeenCalled();
+        expect(assetDeleted).not.toHaveBeenCalled();
+        for (const name of Object.keys(scripts)) expect(scripts[name]).not.toHaveBeenCalled();
+
+        accepts = true;
+        assetManager.emit('asset-change', asset('ready-uuid'));
+        scriptManager.emit('pack-build-end', 'editor');
+        await flushNotifications();
+        expect(assetChanged.mock.calls).toEqual([['ready-uuid']]);
+        expect(scripts.investigatePackerDriver).toHaveBeenCalledTimes(1);
+    });
+
+    it('decides when a queued notification runs, not when it was queued', async () => {
+        let accepts = true;
+        setSceneWorkerLifecycle({ acceptsNotifications: () => accepts } as any);
+        let resolveChanged!: () => void;
+        assetChanged.mockReturnValueOnce(new Promise<void>((resolve) => {
+            resolveChanged = resolve;
+        }));
+        await listenModuleMessages();
+
+        assetManager.emit('asset-change', asset('same-uuid'));
+        assetManager.emit('asset-delete', asset('same-uuid'));
+        await flushNotifications();
+        expect(assetChanged).toHaveBeenCalledTimes(1);
+
+        // The worker starts being reclaimed while the first notification is still in flight.
+        accepts = false;
+        resolveChanged();
+        await flushNotifications();
+        expect(assetDeleted).not.toHaveBeenCalled();
+    });
+
+    it('keeps the build-gate filter in front of the lifecycle check', async () => {
+        const acceptsNotifications = jest.fn(() => true);
+        setSceneWorkerLifecycle({ acceptsNotifications } as any);
+        await listenModuleMessages();
+        assetManager.changeOriginOf.mockReturnValue('build-gate');
+
+        assetManager.emit('asset-change', asset('gate-uuid'));
+        await flushNotifications();
+
+        expect(assetChanged).not.toHaveBeenCalled();
+        expect(acceptsNotifications).not.toHaveBeenCalled();
     });
 });

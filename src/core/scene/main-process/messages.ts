@@ -46,6 +46,15 @@ export async function listenModuleMessages() {
     const { assetManager } = await import('../../assets');
     const { ScriptProxy } = await import('./proxy/script-proxy');
     const { AssetProxy } = await import('./proxy/asset-proxy');
+    const { getSceneWorkerLifecycle } = await import('./lifecycle-registry');
+    // Checked when a notification runs, not when it is queued: it must neither start a stopped worker
+    // nor follow one that is being stopped.
+    const deliverable = () => getSceneWorkerLifecycle()?.acceptsNotifications() ?? true;
+    const notify = (uuid: string, notification: () => Promise<void>) => {
+        enqueueAssetNotification(uuid, generation, async () => {
+            if (deliverable()) await notification();
+        });
+    };
 
     // A stop/restart can happen while the dynamic imports above are pending.
     // Do not attach listeners for that invalidated session.
@@ -55,12 +64,12 @@ export async function listenModuleMessages() {
 
     const onPackBuildEnd = (targetName: string) => {
         if (targetName === 'editor') {
-            enqueueAssetNotification('script', generation, () => ScriptProxy.investigatePackerDriver());
+            notify('script', () => ScriptProxy.investigatePackerDriver());
         }
     };
     const onAssetAdded = (asset: IAsset) => {
         if (isScriptAsset(asset)) {
-            enqueueAssetNotification('script', generation, () => ScriptProxy.loadScript());
+            notify('script', () => ScriptProxy.loadScript());
         }
     };
     const onAssetChanged = (asset: IAsset) => {
@@ -68,15 +77,15 @@ export async function listenModuleMessages() {
             return;
         }
         if (isScriptAsset(asset)) {
-            enqueueAssetNotification('script', generation, () => ScriptProxy.scriptChange());
+            notify('script', () => ScriptProxy.scriptChange());
         }
-        enqueueAssetNotification(asset.uuid, generation, () => AssetProxy.assetChanged(asset.uuid));
+        notify(asset.uuid, () => AssetProxy.assetChanged(asset.uuid));
     };
     const onAssetDeleted = (asset: IAsset) => {
         if (isScriptAsset(asset)) {
-            enqueueAssetNotification('script', generation, () => ScriptProxy.removeScript());
+            notify('script', () => ScriptProxy.removeScript());
         }
-        enqueueAssetNotification(asset.uuid, generation, () => AssetProxy.assetDeleted(asset.uuid));
+        notify(asset.uuid, () => AssetProxy.assetDeleted(asset.uuid));
     };
 
     scriptManager.on('pack-build-end', onPackBuildEnd);

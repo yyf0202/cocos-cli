@@ -88,4 +88,25 @@ describe('ProcessRPC 双向调用测试', () => {
         await rejected;
         await expect(rpc.request('node', 'createNode', ['AfterReconnect'])).resolves.toBe('Node:AfterReconnect');
     });
+
+    test('detach rejects pending calls with its reason and later calls at once, leaving nothing behind', async () => {
+        const pending = rpc.request('node', 'longTask', [], { timeout: 60000 });
+        const rejected = expect(pending).rejects.toThrow('Scene worker stopped');
+        rpc.detach('Scene worker stopped');
+        await rejected;
+        expect(rpc.isConnect()).toBeUndefined();
+
+        const callbacks = (rpc as unknown as { callbacks: Map<number, unknown> }).callbacks;
+        await expect(rpc.request('node', 'createNode', ['Detached'], { timeout: 60000 })).rejects.toThrow('RPC 尚未挂载进程');
+        // No callback and no pending timeout: nothing keeps waiting for a process that cannot answer.
+        expect(callbacks.size).toBe(0);
+
+        rpc.attach(child);
+        await expect(rpc.request('node', 'createNode', ['Reattached'])).resolves.toBe('Node:Reattached');
+        const defaulted = rpc.request('node', 'longTask', []);
+        const reason = expect(defaulted).rejects.toThrow('RPC process detached');
+        rpc.detach();
+        await reason;
+        rpc.attach(child);
+    });
 });
